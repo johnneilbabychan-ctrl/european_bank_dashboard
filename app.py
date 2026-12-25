@@ -160,7 +160,7 @@ if "stream_df" not in st.session_state:
 st.sidebar.title("📡 Live Analytics Controls")
 
 with st.sidebar.expander("⚡ Live Data Feed & Auto-Refresh", expanded=True):
-    uploaded_csv = st.file_uploader("Upload Any CSV (Any Filename)", type=["csv"])
+    uploaded_csv = st.file_uploader("Upload CSV", type=["csv"])
     auto_refresh = st.toggle("Auto-Poll Every 5s", value=False)
     live_sim = st.toggle("Simulate Live Incoming Events", value=False)
     force_sync = st.button("🔄 Force Sync Now", use_container_width=True)
