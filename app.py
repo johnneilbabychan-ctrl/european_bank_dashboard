@@ -1,5 +1,6 @@
 import os
 import time
+from pathlib import Path
 import streamlit as st
 import pandas as pd
 import numpy as np
@@ -14,15 +15,35 @@ st.set_page_config(
     initial_sidebar_state="expanded"
 )
 
-DEFAULT_CSV_PATH = "European_Bank.csv"
+# Resolve European_Bank.csv relative to app.py so it preloads reliably both locally and on Streamlit Community Cloud
+BASE_DIR = Path(__file__).resolve().parent
+DEFAULT_CSV_PATH = BASE_DIR / "European_Bank.csv"
+
+REQUIRED_COLUMNS = [
+    "CreditScore", "Age", "Tenure", "Balance",
+    "NumOfProducts", "IsActiveMember", "Exited"
+]
 
 
-def get_file_signature(file_path: str):
+def get_file_signature(file_path: Path):
     """Returns (exists, modified_timestamp, file_size) to detect live CSV edits."""
-    if os.path.exists(file_path):
-        stat = os.stat(file_path)
+    if file_path.exists():
+        stat = file_path.stat()
         return True, stat.st_mtime, stat.st_size
     return False, None, None
+
+
+@st.cache_data(show_spinner="Preloading European_Bank.csv...")
+def read_local_csv_cached(path_str: str, mtime: float, size: int) -> pd.DataFrame:
+    """Caches the preloaded CSV keyed on file modification time and size."""
+    return pd.read_csv(path_str)
+
+
+def validate_columns(df: pd.DataFrame):
+    """Checks whether required analytical columns are present in the dataset."""
+    missing = [col for col in REQUIRED_COLUMNS if col not in df.columns]
+    if missing:
+        raise ValueError(f"Uploaded CSV is missing required columns: {', '.join(missing)}")
 
 
 def enrich_dataframe(raw_df: pd.DataFrame) -> pd.DataFrame:
@@ -39,7 +60,10 @@ def enrich_dataframe(raw_df: pd.DataFrame) -> pd.DataFrame:
         if col in df.columns:
             df[col] = pd.to_numeric(df[col], errors="coerce")
 
-    df = df.dropna(subset=["CreditScore", "Age", "Tenure", "Balance", "NumOfProducts", "IsActiveMember", "Exited"])
+    df = df.dropna(subset=REQUIRED_COLUMNS)
+
+    if df.empty:
+        return df
 
     df["Engagement_Status"] = df["IsActiveMember"].map({
         1: "Active (Engaged)",
@@ -68,35 +92,47 @@ def enrich_dataframe(raw_df: pd.DataFrame) -> pd.DataFrame:
 
 
 def load_live_base_data(uploaded_file, force_reload: bool):
-    """Loads uploaded CSV or watches local CSV file changes automatically."""
+    """Loads any user-uploaded CSV (by any filename) or preloads European_Bank.csv beside app.py."""
     if uploaded_file is not None:
-        return pd.read_csv(uploaded_file), "Uploaded CSV Stream"
+        uploaded_df = pd.read_csv(uploaded_file)
+        validate_columns(uploaded_df)
+        file_id = (uploaded_file.name, uploaded_file.size)
+        if st.session_state.get("uploaded_file_id") != file_id or force_reload:
+            st.session_state["uploaded_file_id"] = file_id
+            st.session_state["last_sync_time"] = time.strftime("%H:%M:%S")
+        return uploaded_df, f"Uploaded CSV ({uploaded_file.name})"
+
+    # Clear uploaded file tracking when user clears the uploader
+    st.session_state.pop("uploaded_file_id", None)
 
     exists, mtime, size = get_file_signature(DEFAULT_CSV_PATH)
     if not exists:
-        raise FileNotFoundError(f"'{DEFAULT_CSV_PATH}' not found.")
+        raise FileNotFoundError(f"'{DEFAULT_CSV_PATH.name}' not found next to app.py.")
 
     sig = (mtime, size)
+    if force_reload:
+        read_local_csv_cached.clear()
+
     if (
         force_reload
         or "base_raw_df" not in st.session_state
         or st.session_state.get("csv_signature") != sig
     ):
-        st.session_state["base_raw_df"] = pd.read_csv(DEFAULT_CSV_PATH)
+        st.session_state["base_raw_df"] = read_local_csv_cached(str(DEFAULT_CSV_PATH), mtime, size)
         st.session_state["csv_signature"] = sig
         st.session_state["last_sync_time"] = time.strftime("%H:%M:%S")
 
-    return st.session_state["base_raw_df"], f"Live File Watch ({DEFAULT_CSV_PATH})"
+    return st.session_state["base_raw_df"], f"Preloaded ({DEFAULT_CSV_PATH.name})"
 
 
 def append_simulated_batch(df_current: pd.DataFrame, batch_size: int = 25) -> pd.DataFrame:
     """Appends synthetic incoming customer events so you can test live dashboard updates."""
     rng = np.random.default_rng()
-    start_id = int(df_current["CustomerId"].max()) + 1 if "CustomerId" in df_current.columns else 16000000
-    geos = sorted(df_current["Geography"].unique()) if "Geography" in df_current.columns else ["France", "Germany", "Spain"]
+    start_id = int(df_current["CustomerId"].max()) + 1 if "CustomerId" in df_current.columns and not df_current.empty else 16000000
+    geos = sorted(df_current["Geography"].dropna().unique()) if "Geography" in df_current.columns and not df_current.empty else ["France", "Germany", "Spain"]
 
     new_rows = pd.DataFrame({
-        "Year": [int(df_current["Year"].max())] * batch_size if "Year" in df_current.columns else [2025] * batch_size,
+        "Year": [int(df_current["Year"].max())] * batch_size if "Year" in df_current.columns and not df_current.empty else [2025] * batch_size,
         "CustomerId": np.arange(start_id, start_id + batch_size),
         "Surname": rng.choice(["Weber", "Rossi", "Laurent", "Silva", "Keller", "Dubois"], size=batch_size),
         "CreditScore": rng.integers(450, 840, size=batch_size),
@@ -124,7 +160,7 @@ if "stream_df" not in st.session_state:
 st.sidebar.title("📡 Live Analytics Controls")
 
 with st.sidebar.expander("⚡ Live Data Feed & Auto-Refresh", expanded=True):
-    uploaded_csv = st.file_uploader("Upload Live / Updated CSV", type=["csv"])
+    uploaded_csv = st.file_uploader("Upload Any CSV (Any Filename)", type=["csv"])
     auto_refresh = st.toggle("Auto-Poll Every 5s", value=False)
     live_sim = st.toggle("Simulate Live Incoming Events", value=False)
     force_sync = st.button("🔄 Force Sync Now", use_container_width=True)
@@ -134,13 +170,15 @@ with st.sidebar.expander("⚡ Live Data Feed & Auto-Refresh", expanded=True):
 
 try:
     base_df, source_label = load_live_base_data(uploaded_csv, force_sync)
-except FileNotFoundError as err:
-    st.error(f"{err} Place `{DEFAULT_CSV_PATH}` in the working folder or upload a CSV above.")
+except (FileNotFoundError, ValueError) as err:
+    st.warning(f"{err} Upload a compatible CSV in the sidebar to populate the dashboard.")
     st.stop()
 
-# Maintain live working dataframe
-if st.session_state["stream_df"] is None or uploaded_csv is not None or force_sync:
+# Track source changes (e.g., switching from preloaded CSV to an uploaded CSV of any name, or clearing the uploader)
+source_changed = st.session_state.get("active_source_label") != source_label
+if st.session_state["stream_df"] is None or source_changed or force_sync:
     st.session_state["stream_df"] = base_df.copy()
+    st.session_state["active_source_label"] = source_label
 
 if live_sim:
     st.session_state["stream_df"] = append_simulated_batch(st.session_state["stream_df"], batch_size=15)
@@ -148,6 +186,10 @@ if live_sim:
 
 df = enrich_dataframe(st.session_state["stream_df"])
 last_sync = st.session_state.get("last_sync_time", time.strftime("%H:%M:%S"))
+
+if df.empty:
+    st.warning("The loaded CSV has no valid rows after cleaning required numeric columns.")
+    st.stop()
 
 st.sidebar.markdown("---")
 st.sidebar.header("🎛️ Live Segment Filters")
@@ -159,20 +201,25 @@ selected_engagement = st.sidebar.multiselect(
     default=engagement_options
 )
 
+geo_options = sorted(df["Geography"].dropna().unique()) if "Geography" in df.columns else []
 selected_geo = st.sidebar.multiselect(
     "Geography",
-    options=sorted(df["Geography"].unique()),
-    default=sorted(df["Geography"].unique())
+    options=geo_options,
+    default=geo_options
 )
 
 min_prod, max_prod = int(df["NumOfProducts"].min()), int(df["NumOfProducts"].max())
-product_range = st.sidebar.slider(
-    "Product Count Range",
-    min_value=min_prod,
-    max_value=max_prod,
-    value=(min_prod, max_prod),
-    step=1
-)
+if min_prod == max_prod:
+    product_range = (min_prod, max_prod)
+    st.sidebar.caption(f"Product Count: **{min_prod}**")
+else:
+    product_range = st.sidebar.slider(
+        "Product Count Range",
+        min_value=min_prod,
+        max_value=max_prod,
+        value=(min_prod, max_prod),
+        step=1
+    )
 
 st.sidebar.subheader("💰 Financial Thresholds")
 max_bal = max(float(df["Balance"].max()), 5000.0)
@@ -203,7 +250,6 @@ def render_live_analytics_body(
     sim_enabled: bool,
     polling_enabled: bool
 ):
-    # If auto-polling or simulation is enabled inside the fragment, tick simulation if on
     working_df = current_df
     if sim_enabled and polling_enabled:
         working_df = append_simulated_batch(working_df, batch_size=10)
@@ -211,13 +257,16 @@ def render_live_analytics_body(
         working_df = enrich_dataframe(working_df)
         sync_ts = time.strftime("%H:%M:%S")
 
-    filtered_df = working_df[
+    mask = (
         (working_df["Engagement_Status"].isin(selected_engagement)) &
-        (working_df["Geography"].isin(selected_geo)) &
         (working_df["NumOfProducts"].between(product_range[0], product_range[1])) &
         (working_df["Balance"] >= balance_threshold) &
         (working_df["EstimatedSalary"] >= salary_threshold)
-    ]
+    )
+    if "Geography" in working_df.columns and selected_geo:
+        mask = mask & (working_df["Geography"].isin(selected_geo))
+
+    filtered_df = working_df[mask]
 
     status_badge = "🟢 LIVE STREAMING" if (sim_enabled or polling_enabled) else "🔵 LIVE FILE WATCH"
     st.title("🏦 European Bank — Live Retention & Engagement Analytics")
@@ -375,10 +424,11 @@ def render_live_analytics_body(
                 "CustomerId", "Surname", "Geography", "Age", "Balance",
                 "EstimatedSalary", "NumOfProducts", "CreditScore", "Retention_Score", "Churn_Status"
             ]
-            st.dataframe(disengaged_hv[cols].sort_values(by="Balance", ascending=False), use_container_width=True)
+            available_cols = [c for c in cols if c in disengaged_hv.columns]
+            st.dataframe(disengaged_hv[available_cols].sort_values(by="Balance", ascending=False), use_container_width=True)
             st.download_button(
                 "📥 Export Live Outreach Queue (CSV)",
-                data=disengaged_hv[cols].to_csv(index=False).encode("utf-8"),
+                data=disengaged_hv[available_cols].to_csv(index=False).encode("utf-8"),
                 file_name="live_high_value_disengaged.csv",
                 mime="text/csv"
             )
